@@ -1,13 +1,17 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
+  Activity,
   AlertCircle,
   CheckCircle2,
+  Columns3,
   Download,
   FileArchive,
   FileSpreadsheet,
+  Filter,
   FolderOpen,
   Layers,
+  Map as MapIcon,
   Settings2,
   Trash2,
   Upload,
@@ -20,12 +24,23 @@ import {
   type ConvertedFitFile,
   type ExportDatasetType,
 } from './engine/fitConverter';
+import {
+  downsampleRecords,
+  exportToGeoJson,
+  exportToGpx,
+  exportToTcx,
+  filterRowColumns,
+} from './engine/exporters';
+import { RideCharts } from './components/RideCharts';
 
 interface RawEntry {
   id: string;
+  key: string;
   fileName: string;
   bytes: Uint8Array;
 }
+
+const PRESETS_KEY = 'fit_to_csv_selected_columns_v1';
 
 function formatDuration(sec: number | null): string {
   if (sec === null) return '-';
@@ -59,6 +74,40 @@ export function App() {
     timestampFormat: 'iso',
   });
   const [dataset, setDataset] = useState<ExportDatasetType>('records');
+  const [sampleIntervalSec, setSampleIntervalSec] = useState<number>(1);
+  const [viewMode, setViewMode] = useState<'table' | 'charts'>('table');
+
+  // Column picker state (null = all columns)
+  const [showColumnPicker, setShowColumnPicker] = useState(false);
+  const [selectedColumns, setSelectedColumns] = useState<string[] | null>(() => {
+    try {
+      const saved = window.localStorage.getItem(PRESETS_KEY);
+      if (!saved) return null;
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      if (selectedColumns === null) {
+        window.localStorage.removeItem(PRESETS_KEY);
+      } else {
+        window.localStorage.setItem(PRESETS_KEY, JSON.stringify(selectedColumns));
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [selectedColumns]);
+
+  // Filters
+  const [sportFilter, setSportFilter] = useState<string>('all');
+  const [minDistanceKm, setMinDistanceKm] = useState<number>(0);
+  const [dateFrom, setDateFrom] = useState<string>('');
+  const [dateTo, setDateTo] = useState<string>('');
+
   const [rawEntries, setRawEntries] = useState<RawEntry[]>([]);
   const [files, setFiles] = useState<ConvertedFitFile[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -81,21 +130,34 @@ export function App() {
   ) => {
     if (incoming.length === 0) return;
 
+    const existingKeys = new Set(replaceAll ? [] : rawEntries.map((r) => r.key));
     const newRaw: RawEntry[] = [];
     const newConverted: ConvertedFitFile[] = [];
+    let skippedDuplicates = 0;
 
     for (let i = 0; i < incoming.length; i++) {
       const item = incoming[i];
+      const dedupKey = `${item.fileName.toLowerCase()}:${item.bytes.byteLength}`;
+      if (!replaceAll && existingKeys.has(dedupKey)) {
+        skippedDuplicates++;
+        continue;
+      }
+      existingKeys.add(dedupKey);
+
       setBatchProgress({
         done: i,
         total: incoming.length,
         label: `Decoding ${item.fileName}...`,
       });
       const converted = decodeFitBuffer(item.bytes, item.fileName, currentOptions);
-      newRaw.push({ id: converted.id, fileName: item.fileName, bytes: item.bytes });
+      newRaw.push({
+        id: converted.id,
+        key: dedupKey,
+        fileName: item.fileName,
+        bytes: item.bytes,
+      });
       newConverted.push(converted);
 
-      // Yield periodically so large batches (100s of files) keep laptop UI smooth
       if (i % 4 === 3) {
         await new Promise((r) => setTimeout(r, 0));
       }
@@ -113,8 +175,10 @@ export function App() {
     }
 
     const okCount = newConverted.filter((f) => f.status === 'ok').length;
+    const dupText =
+      skippedDuplicates > 0 ? ` (skipped ${skippedDuplicates} duplicate file(s))` : '';
     setNotice(
-      `Decoded ${okCount} of ${newConverted.length} FIT file(s) locally with zero upload.`,
+      `Decoded ${okCount} of ${newConverted.length} FIT file(s) locally with zero upload${dupText}.`,
     );
   };
 
@@ -170,20 +234,67 @@ export function App() {
     }
   };
 
+  // Distinct sports for filter dropdown
+  const availableSports = useMemo(() => {
+    const set = new Set<string>();
+    for (const f of files) {
+      if (f.status === 'ok' && f.summary.sport && f.summary.sport !== '-') {
+        set.add(f.summary.sport);
+      }
+    }
+    return Array.from(set).sort();
+  }, [files]);
+
+  // Filtered files list
+  const filteredFiles = useMemo(() => {
+    return files.filter((f) => {
+      if (sportFilter !== 'all' && f.summary.sport !== sportFilter) return false;
+      if (minDistanceKm > 0 && (f.summary.distanceKm ?? 0) < minDistanceKm) return false;
+      if (dateFrom && f.summary.startTime !== '-') {
+        const d = f.summary.startTime.slice(0, 10);
+        if (d < dateFrom) return false;
+      }
+      if (dateTo && f.summary.startTime !== '-') {
+        const d = f.summary.startTime.slice(0, 10);
+        if (d > dateTo) return false;
+      }
+      return true;
+    });
+  }, [files, sportFilter, minDistanceKm, dateFrom, dateTo]);
+
+  // Aggregate batch stats across filtered valid files
+  const batchStats = useMemo(() => {
+    const ok = filteredFiles.filter((f) => f.status === 'ok');
+    const totalDistanceKm = ok.reduce((s, f) => s + (f.summary.distanceKm ?? 0), 0);
+    const totalTimerSec = ok.reduce((s, f) => s + (f.summary.timerSeconds ?? 0), 0);
+    const totalAscentM = ok.reduce((s, f) => s + (f.summary.totalAscentM ?? 0), 0);
+    const totalLaps = ok.reduce((s, f) => s + f.lapCount, 0);
+    return {
+      count: ok.length,
+      totalDistanceKm: Number(totalDistanceKm.toFixed(1)),
+      totalHours: Number((totalTimerSec / 3600).toFixed(1)),
+      totalAscentM: Math.round(totalAscentM),
+      totalLaps,
+    };
+  }, [filteredFiles]);
+
   const selectedFile = useMemo(
-    () => files.find((f) => f.id === selectedId) ?? files[0] ?? null,
-    [files, selectedId],
+    () => filteredFiles.find((f) => f.id === selectedId) ?? filteredFiles[0] ?? null,
+    [filteredFiles, selectedId],
   );
 
-  const previewRows = useMemo(() => {
-    if (!selectedFile) return [];
-    return getDatasetRows(selectedFile, dataset);
-  }, [selectedFile, dataset]);
+  // Transform dataset rows with downsampling (for records)
+  const getPreparedRows = (file: ConvertedFitFile, forDataset: ExportDatasetType) => {
+    const raw = getDatasetRows(file, forDataset);
+    return forDataset === 'records' ? downsampleRecords(raw, sampleIntervalSec) : raw;
+  };
 
-  const previewColumns = useMemo(() => {
+  const allColumnsForSelected = useMemo(() => {
+    if (!selectedFile) return [];
+    const rows = getPreparedRows(selectedFile, dataset);
     const cols: string[] = [];
     const seen = new Set<string>();
-    for (const row of previewRows.slice(0, 50)) {
+    for (const row of rows.slice(0, 50)) {
       for (const k of Object.keys(row)) {
         if (!seen.has(k)) {
           seen.add(k);
@@ -192,40 +303,80 @@ export function App() {
       }
     }
     return cols;
-  }, [previewRows]);
+  }, [selectedFile, dataset, sampleIntervalSec]);
 
-  const totalOkFiles = files.filter((f) => f.status === 'ok').length;
-  const totalRowsForDataset = files.reduce(
-    (sum, f) => sum + getDatasetRows(f, dataset).length,
+  const previewRows = useMemo(() => {
+    if (!selectedFile) return [];
+    const prepared = getPreparedRows(selectedFile, dataset);
+    return filterRowColumns(prepared, selectedColumns);
+  }, [selectedFile, dataset, sampleIntervalSec, selectedColumns]);
+
+  const previewColumns = useMemo(() => {
+    if (selectedColumns && selectedColumns.length > 0) {
+      return selectedColumns.filter((c) => allColumnsForSelected.includes(c));
+    }
+    return allColumnsForSelected;
+  }, [selectedColumns, allColumnsForSelected]);
+
+  const totalRowsForDataset = filteredFiles.reduce(
+    (sum, f) => sum + getPreparedRows(f, dataset).length,
     0,
   );
 
   const handleDownloadSingleCsv = (file: ConvertedFitFile) => {
-    const rows = getDatasetRows(file, dataset);
+    const rows = filterRowColumns(getPreparedRows(file, dataset), selectedColumns);
     const csv = rowsToCsv(rows);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    triggerDownload(blob, `${baseNameWithoutExt(file.fileName)}_${dataset}.csv`);
+    const suffix = dataset === 'records' && sampleIntervalSec > 1 ? `_${sampleIntervalSec}s` : '';
+    triggerDownload(
+      new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+      `${baseNameWithoutExt(file.fileName)}_${dataset}${suffix}.csv`,
+    );
+  };
+
+  const handleDownloadAltFormat = (file: ConvertedFitFile, fmt: 'gpx' | 'tcx' | 'geojson') => {
+    const recs = downsampleRecords(file.records, sampleIntervalSec);
+    if (fmt === 'gpx') {
+      triggerDownload(
+        new Blob([exportToGpx(file, recs)], { type: 'application/gpx+xml' }),
+        `${baseNameWithoutExt(file.fileName)}.gpx`,
+      );
+    } else if (fmt === 'tcx') {
+      triggerDownload(
+        new Blob([exportToTcx(file, recs)], { type: 'application/vnd.garmin.tcx+xml' }),
+        `${baseNameWithoutExt(file.fileName)}.tcx`,
+      );
+    } else {
+      triggerDownload(
+        new Blob([exportToGeoJson(file, recs)], { type: 'application/geo+json' }),
+        `${baseNameWithoutExt(file.fileName)}.geojson`,
+      );
+    }
   };
 
   const handleDownloadCombinedCsv = () => {
-    const allRows = files.flatMap((f) =>
-      f.status === 'ok' ? getDatasetRows(f, dataset) : [],
+    const allRows = filteredFiles.flatMap((f) =>
+      f.status === 'ok'
+        ? filterRowColumns(getPreparedRows(f, dataset), selectedColumns)
+        : [],
     );
     if (allRows.length === 0) return;
     const csv = rowsToCsv(allRows);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    triggerDownload(blob, `combined_${totalOkFiles}_rides_${dataset}.csv`);
+    const suffix = dataset === 'records' && sampleIntervalSec > 1 ? `_${sampleIntervalSec}s` : '';
+    triggerDownload(
+      new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+      `combined_${batchStats.count}_rides_${dataset}${suffix}.csv`,
+    );
   };
 
   const handleDownloadZip = async () => {
-    const okFiles = files.filter((f) => f.status === 'ok');
+    const okFiles = filteredFiles.filter((f) => f.status === 'ok');
     if (okFiles.length === 0) return;
     setZipBusy(true);
     try {
       const zip = new JSZip();
       const allRows: Record<string, unknown>[] = [];
       for (const f of okFiles) {
-        const rows = getDatasetRows(f, dataset);
+        const rows = filterRowColumns(getPreparedRows(f, dataset), selectedColumns);
         allRows.push(...rows);
         if (rows.length > 0) {
           zip.file(
@@ -241,6 +392,43 @@ export function App() {
       triggerDownload(blob, `fit-csv-export-${dataset}.zip`);
     } finally {
       setZipBusy(false);
+    }
+  };
+
+  const applyPreset = (preset: 'all' | 'gps_hr' | 'power_speed' | 'minimal') => {
+    if (preset === 'all') {
+      setSelectedColumns(null);
+    } else if (preset === 'gps_hr') {
+      setSelectedColumns([
+        'source_file',
+        'timestamp',
+        'lap_number',
+        'latitude_deg',
+        'longitude_deg',
+        'altitude_m',
+        'heart_rate_bpm',
+        'cadence_rpm',
+      ]);
+    } else if (preset === 'power_speed') {
+      setSelectedColumns([
+        'source_file',
+        'timestamp',
+        'lap_number',
+        'distance_km',
+        'speed_kmh',
+        'power_w',
+        'cadence_rpm',
+        'heart_rate_bpm',
+      ]);
+    } else {
+      setSelectedColumns([
+        'source_file',
+        'timestamp',
+        'lap_number',
+        'distance_km',
+        'speed_kmh',
+        'heart_rate_bpm',
+      ]);
     }
   };
 
@@ -264,12 +452,12 @@ export function App() {
               <h1 className="text-sm font-bold tracking-tight text-slate-100">
                 FIT → CSV Converter
               </h1>
-              <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              <span className="hidden sm:inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                 NO FILE LIMIT • 100% LOCAL LAPTOP
               </span>
             </div>
             <p className="text-[11px] text-slate-400 truncate">
-              Garmin / ANT+ binary .FIT to CSV • Records with Lap #, Lap Summaries & Sessions
+              CSV, GPX, TCX & GeoJSON • Downsampling, Route Map & Lap Telemetry
             </p>
           </div>
         </div>
@@ -281,7 +469,7 @@ export function App() {
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
-            <span>Add .FIT / .ZIP Files</span>
+            <span>Add .FIT / .ZIP</span>
           </button>
 
           <button
@@ -329,6 +517,54 @@ export function App() {
         </div>
       </header>
 
+      {/* Batch Summary Dashboard */}
+      {files.length > 0 && (
+        <div className="bg-[#0a0f18] border-b border-slate-800/90 px-4 py-1.5 flex flex-wrap items-center justify-between gap-3 text-[11px] tabular-nums shrink-0">
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="text-slate-400">Rides: <strong className="text-slate-100">{batchStats.count}</strong></span>
+            <span className="text-slate-400">Total Dist: <strong className="text-emerald-300">{batchStats.totalDistanceKm.toLocaleString()} km</strong></span>
+            <span className="text-slate-400">Total Time: <strong className="text-cyan-300">{batchStats.totalHours} h</strong></span>
+            <span className="text-slate-400">Total Ascent: <strong className="text-amber-300">{batchStats.totalAscentM.toLocaleString()} m</strong></span>
+            <span className="text-slate-400">Laps: <strong className="text-slate-100">{batchStats.totalLaps}</strong></span>
+          </div>
+          <div className="flex items-center gap-2 text-slate-400">
+            <Filter className="w-3 h-3 text-cyan-400" />
+            <select
+              value={sportFilter}
+              onChange={(e) => setSportFilter(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-200"
+            >
+              <option value="all">All Sports</option>
+              {availableSports.map((sp) => (
+                <option key={sp} value={sp}>{sp}</option>
+              ))}
+            </select>
+            <input
+              type="number"
+              min={0}
+              placeholder="Min km"
+              value={minDistanceKm || ''}
+              onChange={(e) => setMinDistanceKm(Number(e.target.value) || 0)}
+              className="w-16 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-200"
+            />
+            <input
+              type="date"
+              value={dateFrom}
+              onChange={(e) => setDateFrom(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-[10px] text-slate-200"
+              title="Date from"
+            />
+            <input
+              type="date"
+              value={dateTo}
+              onChange={(e) => setDateTo(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-[10px] text-slate-200"
+              title="Date to"
+            />
+          </div>
+        </div>
+      )}
+
       {notice && (
         <div className="bg-emerald-950/40 border-b border-emerald-500/30 px-4 py-1.5 flex items-center justify-between text-xs text-emerald-200 shrink-0">
           <span>{notice}</span>
@@ -344,8 +580,8 @@ export function App() {
 
       {/* Main Split Workspace */}
       <main className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[360px_minmax(0,1fr)] gap-3 p-3">
-        {/* Left Sidebar: Dropzone + Options + File Queue */}
-        <aside className="flex flex-col min-h-[420px] lg:min-h-0 gap-3">
+        {/* Left Sidebar */}
+        <aside className="flex flex-col min-h-[420px] lg:min-h-0 gap-2.5">
           {/* Drag & Drop Zone */}
           <div
             onDragOver={(e) => {
@@ -361,22 +597,22 @@ export function App() {
               }
             }}
             onClick={() => fileInputRef.current?.click()}
-            className={`rounded-xl border-2 border-dashed p-4 text-center cursor-pointer transition-colors shrink-0 ${
+            className={`rounded-xl border-2 border-dashed p-3 text-center cursor-pointer transition-colors shrink-0 ${
               isDragging
                 ? 'border-emerald-400 bg-emerald-500/10'
                 : 'border-slate-700/80 bg-[#0d1420] hover:border-cyan-500/60'
             }`}
           >
-            <Upload className="w-6 h-6 text-emerald-400 mx-auto mb-1.5" />
+            <Upload className="w-5 h-5 text-emerald-400 mx-auto mb-1" />
             <div className="text-xs font-semibold text-slate-100">
-              Drop unlimited .FIT files or .ZIP here
+              Drop unlimited .FIT or .ZIP files
             </div>
-            <div className="text-[11px] text-slate-400 mt-0.5">
-              Or click to browse • Processed offline in your browser
+            <div className="text-[10px] text-slate-400">
+              Auto-deduplicates overlapping folders • 100% offline
             </div>
             {batchProgress && (
-              <div className="mt-2.5 space-y-1">
-                <div className="text-[11px] text-cyan-300 font-medium">
+              <div className="mt-2 space-y-1">
+                <div className="text-[10px] text-cyan-300 font-medium">
                   {batchProgress.label} ({batchProgress.done}/{batchProgress.total})
                 </div>
                 <div className="h-1.5 bg-slate-900 rounded-full overflow-hidden">
@@ -391,11 +627,21 @@ export function App() {
             )}
           </div>
 
-          {/* Export Dataset & Options */}
-          <div className="rounded-xl border border-slate-800 bg-[#0b1019] p-3 space-y-2.5 shrink-0 text-xs">
-            <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              <Settings2 className="w-3.5 h-3.5 text-cyan-400" />
-              <span>CSV Export Mode & Options</span>
+          {/* Export Mode & Options */}
+          <div className="rounded-xl border border-slate-800 bg-[#0b1019] p-3 space-y-2 shrink-0 text-xs">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                <Settings2 className="w-3.5 h-3.5 text-cyan-400" />
+                <span>Export Mode & Sampling</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowColumnPicker((v) => !v)}
+                className="flex items-center gap-1 px-2 py-0.5 rounded border border-slate-700 bg-slate-900 text-[10px] text-cyan-300 cursor-pointer"
+              >
+                <Columns3 className="w-3 h-3" />
+                <span>Columns</span>
+              </button>
             </div>
 
             <div className="grid grid-cols-2 gap-1.5">
@@ -422,7 +668,59 @@ export function App() {
               ))}
             </div>
 
-            <div className="space-y-1.5 pt-1 text-[11px] text-slate-300">
+            {dataset === 'records' && (
+              <div className="flex items-center justify-between gap-2 text-[11px] text-slate-300 pt-0.5">
+                <span>Record Interval (Downsample)</span>
+                <select
+                  value={sampleIntervalSec}
+                  onChange={(e) => setSampleIntervalSec(Number(e.target.value))}
+                  className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-[11px]"
+                >
+                  <option value={1}>1s (All rows)</option>
+                  <option value={5}>Every 5s</option>
+                  <option value={10}>Every 10s</option>
+                  <option value={30}>Every 30s</option>
+                  <option value={60}>Every 60s</option>
+                </select>
+              </div>
+            )}
+
+            {showColumnPicker && allColumnsForSelected.length > 0 && (
+              <div className="rounded-lg border border-slate-800 bg-slate-950/90 p-2 space-y-1.5 text-[10px]">
+                <div className="flex flex-wrap gap-1">
+                  <button type="button" onClick={() => applyPreset('all')} className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 cursor-pointer">All</button>
+                  <button type="button" onClick={() => applyPreset('gps_hr')} className="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 cursor-pointer">GPS+HR</button>
+                  <button type="button" onClick={() => applyPreset('power_speed')} className="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300 cursor-pointer">Power+Spd</button>
+                  <button type="button" onClick={() => applyPreset('minimal')} className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 cursor-pointer">Minimal</button>
+                </div>
+                <div className="max-h-28 overflow-y-auto grid grid-cols-2 gap-1 pt-1">
+                  {allColumnsForSelected.map((col) => {
+                    const checked = selectedColumns === null || selectedColumns.includes(col);
+                    return (
+                      <label key={col} className="flex items-center gap-1 truncate cursor-pointer text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            const base = selectedColumns ?? [...allColumnsForSelected];
+                            if (base.includes(col)) {
+                              const next = base.filter((c) => c !== col);
+                              setSelectedColumns(next.length > 0 ? next : [col]);
+                            } else {
+                              setSelectedColumns([...base, col]);
+                            }
+                          }}
+                          className="accent-emerald-400"
+                        />
+                        <span className="truncate">{col}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1 pt-0.5 text-[11px] text-slate-300">
               <label className="flex items-center justify-between gap-2 cursor-pointer">
                 <span>Semicircles → Decimal Lat/Lon (°)</span>
                 <input
@@ -437,7 +735,6 @@ export function App() {
                   className="accent-emerald-400"
                 />
               </label>
-
               <label className="flex items-center justify-between gap-2 cursor-pointer">
                 <span>Include km/h & km columns</span>
                 <input
@@ -452,9 +749,8 @@ export function App() {
                   className="accent-emerald-400"
                 />
               </label>
-
               <label className="flex items-center justify-between gap-2 cursor-pointer">
-                <span>Include all extra/developer fields</span>
+                <span>Include extra/developer fields</span>
                 <input
                   type="checkbox"
                   checked={options.includeAllRawFields}
@@ -467,9 +763,8 @@ export function App() {
                   className="accent-emerald-400"
                 />
               </label>
-
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span>Timestamp Format</span>
+              <div className="flex items-center justify-between gap-2">
+                <span>Timestamp</span>
                 <select
                   value={options.timestampFormat}
                   onChange={(e) =>
@@ -487,26 +782,28 @@ export function App() {
             </div>
           </div>
 
-          {/* Batch Queue List */}
+          {/* Batch Queue */}
           <div className="flex-1 min-h-0 flex flex-col rounded-xl border border-slate-800 bg-[#0b1019] overflow-hidden">
             <div className="px-3 py-2 border-b border-slate-800 flex items-center justify-between text-xs shrink-0">
               <span className="font-semibold text-slate-200">
-                Loaded Files ({files.length})
+                Files ({filteredFiles.length}/{files.length})
               </span>
               <span className="text-[11px] text-slate-400 tabular-nums">
-                {totalRowsForDataset.toLocaleString()} {dataset} rows
+                {totalRowsForDataset.toLocaleString()} rows
               </span>
             </div>
 
             <div className="flex-1 overflow-y-auto divide-y divide-slate-800/70">
-              {files.length === 0 ? (
+              {filteredFiles.length === 0 ? (
                 <div className="p-6 text-center text-xs text-slate-500">
-                  No files loaded yet. Drop your `.fit` files or select your rides folder.
+                  {files.length === 0
+                    ? 'Drop .fit files or select a folder to begin.'
+                    : 'No files match the active filters.'}
                 </div>
               ) : (
-                files.map((f) => {
+                filteredFiles.map((f) => {
                   const active = selectedFile?.id === f.id;
-                  const rowsLen = getDatasetRows(f, dataset).length;
+                  const rowsLen = getPreparedRows(f, dataset).length;
                   return (
                     <div
                       key={f.id}
@@ -552,8 +849,7 @@ export function App() {
               )}
             </div>
 
-            {/* Batch Download Actions */}
-            {totalOkFiles > 0 && (
+            {batchStats.count > 0 && (
               <div className="p-2.5 border-t border-slate-800 bg-[#090d14] grid grid-cols-2 gap-2 shrink-0">
                 <button
                   type="button"
@@ -577,19 +873,19 @@ export function App() {
           </div>
         </aside>
 
-        {/* Right Pane: Ride Summary + Live CSV Preview Table */}
+        {/* Right Pane: Summary + Table / Charts View */}
         <section className="flex flex-col min-h-[460px] lg:min-h-0 rounded-xl border border-slate-800 bg-[#0b1019] overflow-hidden">
           {!selectedFile ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
               <div className="max-w-md space-y-2">
                 <FileSpreadsheet className="w-10 h-10 text-slate-600 mx-auto" />
                 <h2 className="text-sm font-semibold text-slate-200">
-                  Ready for Unlimited FIT → CSV Conversion
+                  Unlimited Local FIT → CSV / GPX / TCX / GeoJSON
                 </h2>
                 <p className="text-xs text-slate-400 leading-relaxed">
-                  Click <strong className="text-emerald-300">Add .FIT / .ZIP Files</strong> or{' '}
-                  <strong className="text-cyan-300">Select Folder</strong> to load all your ride files at once.
-                  Every file stays on your laptop and exports cleanly as individual CSVs, a merged master CSV, or a ZIP archive.
+                  Click <strong className="text-emerald-300">Add .FIT / .ZIP</strong> or{' '}
+                  <strong className="text-cyan-300">Select Folder</strong> to load rides.
+                  Preview route maps and HR/speed/elevation charts offline before exporting.
                 </p>
               </div>
             </div>
@@ -603,99 +899,130 @@ export function App() {
                   </div>
                   <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
                     {selectedFile.summary.sport} • {selectedFile.summary.startTime} •{' '}
-                    {selectedFile.recordCount.toLocaleString()} records •{' '}
-                    {selectedFile.lapCount} laps
+                    {formatDuration(selectedFile.summary.timerSeconds)} •{' '}
+                    {selectedFile.summary.distanceKm ?? '-'} km •{' '}
+                    {selectedFile.summary.avgHeartRate ?? '-'} bpm avg
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 text-[11px] tabular-nums">
-                  <div className="px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800">
-                    <span className="text-slate-400">Dist: </span>
-                    <strong className="text-slate-100">
-                      {selectedFile.summary.distanceKm ?? '-'} km
-                    </strong>
-                  </div>
-                  <div className="px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800">
-                    <span className="text-slate-400">Timer: </span>
-                    <strong className="text-slate-100">
-                      {formatDuration(selectedFile.summary.timerSeconds)}
-                    </strong>
-                  </div>
-                  <div className="px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800">
-                    <span className="text-slate-400">Avg Speed: </span>
-                    <strong className="text-cyan-300">
-                      {selectedFile.summary.avgSpeedKmh ?? '-'} km/h
-                    </strong>
-                  </div>
-                  <div className="px-2.5 py-1 rounded-md bg-slate-900 border border-slate-800">
-                    <span className="text-slate-400">Avg HR: </span>
-                    <strong className="text-rose-300">
-                      {selectedFile.summary.avgHeartRate ?? '-'} bpm
-                    </strong>
-                  </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <button
                     type="button"
                     onClick={() => handleDownloadSingleCsv(selectedFile)}
                     className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    <span>Download CSV</span>
+                    <Download className="w-3 h-3" />
+                    <span>CSV</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadAltFormat(selectedFile, 'gpx')}
+                    className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-cyan-200 font-semibold cursor-pointer"
+                  >
+                    GPX
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadAltFormat(selectedFile, 'tcx')}
+                    className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-200 font-semibold cursor-pointer"
+                  >
+                    TCX
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadAltFormat(selectedFile, 'geojson')}
+                    className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-200 font-semibold cursor-pointer"
+                  >
+                    GeoJSON
                   </button>
                 </div>
               </div>
 
-              {/* CSV Preview Table */}
-              <div className="px-3 py-1.5 border-b border-slate-800/80 bg-[#090d14] flex items-center justify-between text-[11px] text-slate-400 shrink-0">
-                <span>
-                  Previewing <strong className="text-slate-200">{dataset}</strong> ({Math.min(100, previewRows.length)} of {previewRows.length.toLocaleString()} rows • {previewColumns.length} columns)
+              {/* View Mode Switcher */}
+              <div className="px-3 py-1.5 border-b border-slate-800/80 bg-[#090d14] flex items-center justify-between text-[11px] shrink-0">
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('table')}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                      viewMode === 'table'
+                        ? 'bg-slate-800 text-slate-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <FileSpreadsheet className="w-3 h-3" />
+                    <span>CSV Preview</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('charts')}
+                    className={`flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold cursor-pointer ${
+                      viewMode === 'charts'
+                        ? 'bg-slate-800 text-cyan-300'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <MapIcon className="w-3 h-3" />
+                    <span>Route Map & Charts</span>
+                  </button>
+                </div>
+                <span className="text-slate-400 tabular-nums flex items-center gap-1.5">
+                  <Activity className="w-3 h-3 text-emerald-400" />
+                  {dataset === 'records' && sampleIntervalSec > 1
+                    ? `Downsampled ${sampleIntervalSec}s • `
+                    : ''}
+                  {Math.min(100, previewRows.length)} / {previewRows.length.toLocaleString()} rows • {previewColumns.length} cols
                 </span>
-                <span>Full dataset included on download</span>
               </div>
 
-              <div className="flex-1 overflow-auto">
-                {previewRows.length === 0 ? (
-                  <div className="p-8 text-center text-xs text-slate-500">
-                    No `{dataset}` messages present in this FIT file.
-                  </div>
-                ) : (
-                  <table className="w-full text-left border-collapse text-[11px] tabular-nums">
-                    <thead className="sticky top-0 bg-slate-900 border-b border-slate-800 z-10">
-                      <tr>
-                        <th className="px-2.5 py-2 text-slate-500 font-semibold border-r border-slate-800/80">
-                          #
-                        </th>
-                        {previewColumns.map((col) => (
-                          <th
-                            key={col}
-                            className="px-2.5 py-2 text-slate-300 font-semibold whitespace-nowrap border-r border-slate-800/60"
-                          >
-                            {col}
+              {viewMode === 'charts' ? (
+                <RideCharts records={selectedFile.records} />
+              ) : (
+                <div className="flex-1 overflow-auto">
+                  {previewRows.length === 0 ? (
+                    <div className="p-8 text-center text-xs text-slate-500">
+                      No `{dataset}` messages present in this FIT file.
+                    </div>
+                  ) : (
+                    <table className="w-full text-left border-collapse text-[11px] tabular-nums">
+                      <thead className="sticky top-0 bg-slate-900 border-b border-slate-800 z-10">
+                        <tr>
+                          <th className="px-2.5 py-2 text-slate-500 font-semibold border-r border-slate-800/80">
+                            #
                           </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800/60">
-                      {previewRows.slice(0, 100).map((row, idx) => (
-                        <tr key={idx} className="hover:bg-slate-900/50">
-                          <td className="px-2.5 py-1.5 text-slate-500 border-r border-slate-800/60">
-                            {idx + 1}
-                          </td>
                           {previewColumns.map((col) => (
-                            <td
+                            <th
                               key={col}
-                              className="px-2.5 py-1.5 text-slate-200 whitespace-nowrap border-r border-slate-800/40 max-w-[220px] truncate"
+                              className="px-2.5 py-2 text-slate-300 font-semibold whitespace-nowrap border-r border-slate-800/60"
                             >
-                              {row[col] !== undefined && row[col] !== null
-                                ? String(row[col])
-                                : ''}
-                            </td>
+                              {col}
+                            </th>
                           ))}
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                )}
-              </div>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60">
+                        {previewRows.slice(0, 100).map((row, idx) => (
+                          <tr key={idx} className="hover:bg-slate-900/50">
+                            <td className="px-2.5 py-1.5 text-slate-500 border-r border-slate-800/60">
+                              {idx + 1}
+                            </td>
+                            {previewColumns.map((col) => (
+                              <td
+                                key={col}
+                                className="px-2.5 py-1.5 text-slate-200 whitespace-nowrap border-r border-slate-800/40 max-w-[220px] truncate"
+                              >
+                                {row[col] !== undefined && row[col] !== null
+                                  ? String(row[col])
+                                  : ''}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </div>
+              )}
             </>
           )}
         </section>
