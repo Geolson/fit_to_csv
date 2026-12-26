@@ -1,6 +1,6 @@
-# FIT → CSV Converter
+﻿# FIT â†’ CSV Converter
 
-A fast, 100% client-side web app for batch-converting Garmin / ANT+ `.fit` activity files to `.csv` directly in your browser—with **no file count limit**, **no server uploads**, and full **lap-level support**.
+A fast, 100% client-side web app for batch-converting Garmin / ANT+ `.fit` activity files to `.csv` directly in your browserâ€”with **no file count limit**, **no server uploads**, and full **lap-level support**.
 
 ## Features
 
@@ -63,5 +63,19 @@ Cycling computers and GPS watches typically record one `record` message every **
 
 ## Notes
 
-- All parsing happens locally in memory using `@garmin/fitsdk`—your ride files never leave your laptop.
+- All parsing happens locally in memory using `@garmin/fitsdk`â€”your ride files never leave your laptop.
 - `package.json` uses `@rollup/wasm-node` via `overrides` so Vite and Vitest run cleanly on Windows systems where unsigned native `.node` binaries are restricted by Application Control policies.
+
+## Privacy
+
+- **100% Local Processing:** All .fit files, .zip archives, GPS tracks, and exported CSVs are decoded strictly in memory inside your browser—nothing is ever uploaded to any server.
+- **Strict Content Security Policy (CSP):** index.html enforces connect-src 'self' blob: and eferrer="no-referrer" so the browser blocks outbound tracking or data exfiltration.
+
+## GitHub Pages Deployment
+
+This repo includes .github/workflows/deploy.yml, public/.nojekyll, and ase: './' in ite.config.ts.
+
+1. Push to master (or main) on GitHub.
+2. Open **Settings → Pages** in your GitHub repository.
+3. Under **Build and deployment → Source**, select **GitHub Actions**.
+4. Your site will automatically build, run tests, and deploy to https://<username>.github.io/<repo-name>/ *(free GitHub Pages requires a public repository; private repos can use Vercel or Netlify)*.
